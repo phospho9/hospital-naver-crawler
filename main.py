@@ -51,7 +51,6 @@ def build_search_queries(name, address):
     city_gun = addr_parts[1] if len(addr_parts) > 1 else ""
     dong_eup = addr_parts[2] if len(addr_parts) > 2 else ""
 
-    # 시/도 축약형 보정 (예: 서울특별시 -> 서울, 경기도 -> 경기)
     short_prov = re.sub(r'(특별자치시|특별자치도|특별시|광역시|도)$', '', province)
 
     queries = []
@@ -85,7 +84,6 @@ def pick_best_place_id(html_content, target_name, target_address):
     if not candidates:
         return None
 
-    # 중복 제거하되 노출 순서 유지
     unique_ids = list(dict.fromkeys(candidates))
     if len(unique_ids) == 1:
         return unique_ids[0]
@@ -97,7 +95,6 @@ def pick_best_place_id(html_content, target_name, target_address):
     best_score = -1
 
     for pid in unique_ids[:5]:
-        # 해당 ID 주변 600자 컨텍스트에서 이름/지역 일치도 점수 계산
         idx = html_content.find(pid)
         if idx == -1:
             continue
@@ -188,7 +185,6 @@ def parse_merged_apollo_state(home_html, info_html):
         'road_guide': None,
     }
 
-    # 1. 소개글 & 찾아가는 길 & 주차 상세 추출
     intro_candidates = [
         target_place.get("description"),
         target_place.get("introduction"),
@@ -196,7 +192,6 @@ def parse_merged_apollo_state(home_html, info_html):
     ]
     valid_intros = [clean_naver_ui_text(c) for c in intro_candidates if clean_naver_ui_text(c)]
     if valid_intros:
-        # 가장 길고 상세한 소개문 선택
         result['raw_intro'] = max(valid_intros, key=len)
 
     road = clean_naver_ui_text(target_place.get("road") or target_place.get("wayToGo"))
@@ -207,7 +202,6 @@ def parse_merged_apollo_state(home_html, info_html):
     if parking:
         result['parking_info'] = parking
 
-    # 2. 편의시설 및 진료 키워드 추출
     conveniences = target_place.get("conveniences") or target_place.get("facilityInfo") or []
     if isinstance(conveniences, list):
         result['conveniences'] = [str(c).strip() for c in conveniences if c]
@@ -216,7 +210,6 @@ def parse_merged_apollo_state(home_html, info_html):
     if isinstance(keywords, list):
         result['keywords'] = [str(k).strip() for k in keywords if k]
 
-    # 3. 요일별 진료시간 & 휴게시간 정밀 파싱
     weekdays_order = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일', '공휴일']
     parsed_hours = {}
 
@@ -361,7 +354,6 @@ def analyze_hospital_data(home_text, info_text, home_html, info_html, name=""):
 
     flags['description'] = build_enriched_description(apollo_res, fallback_res.get('raw_intro'))
 
-    # 태그 판별용 정제 코퍼스 (메뉴 찌꺼기가 아닌 실제 소개/편의/키워드 중심)
     conveniences_str = " ".join(apollo_res.get('conveniences', [])) if apollo_res else ""
     keywords_str = " ".join(apollo_res.get('keywords', [])) if apollo_res else ""
     parking_str = (apollo_res.get('parking_info') or "") if apollo_res else ""
@@ -369,7 +361,6 @@ def analyze_hospital_data(home_text, info_text, home_html, info_html, name=""):
 
     flags['is_hanbang'] = determine_hanbang_type(name, f"{signal_corpus} {combined_text.lower()}")
 
-    # 진료시간 기반 야간/365 판별
     biz_hours_str = flags['business_hours'] or ""
     night_found = any(int(h) >= 20 for h, _ in re.findall(r'~\s*(\d{1,2}):(\d{2})', biz_hours_str))
     flags['has_night'] = 1 if (night_found or "야간진료" in name) else 0
@@ -378,7 +369,220 @@ def analyze_hospital_data(home_text, info_text, home_html, info_html, name=""):
     has_sun = "일요일:" in biz_hours_str and "휴무" not in biz_hours_str.split("일요일:")[1].split("\n")[0]
     flags['has_365'] = 1 if (has_sat and has_sun) or "365" in name else 0
 
-    # 특화 진료 및 편의 플래그
     flags['has_parking'] = 1 if ('주차' in conveniences_str or '주차' in parking_str or '주차가능' in signal_corpus) else 0
     flags['has_ward'] = 1 if (('병원' in name and '의원' not in name) or re.search(r'(입원실|병상|입원집중)', signal_corpus)) else 0
-    flags['has_chuna'] =
+    flags['has_chuna'] = 1 if re.search(r'(추나|척추교정|골반교정)', signal_corpus) else 0
+    flags['has_yakchim'] = 1 if re.search(r'(약침|봉침|봉약침)', signal_corpus) else 0
+    flags['is_cheopyak'] = 1 if re.search(r'(첩약|한약|보약|공진단|경옥고)', signal_corpus) else 0
+    flags['is_traffic_acc'] = 1 if re.search(r'(교통사고|자동차보험|자보|후유증)', signal_corpus) else 0
+    flags['is_silbi'] = 1 if re.search(r'(도수치료|체외충격파|실비|실손)', signal_corpus) else 0
+
+    return flags
+
+# ---------------------------------------------------------------------------
+# 5. Playwright 수집 엔진
+# ---------------------------------------------------------------------------
+def crawl_naver_place(query, target_name, target_address, page):
+    search_url = f"https://m.search.naver.com/search.naver?query={query}"
+    try:
+        page.goto(search_url, timeout=15000, wait_until="domcontentloaded")
+        page.wait_for_timeout(random.randint(900, 1400))
+
+        search_html = page.content()
+        place_id = pick_best_place_id(search_html, target_name, target_address)
+
+        if not place_id:
+            print("      🔸 [ID 미탐지] 검색 결과 내 일치 Place ID 없음")
+            return None
+
+        print(f"      🔹 [ID 매칭 성공] Place ID: {place_id}")
+        navermap_url = f"https://m.place.naver.com/hospital/{place_id}/home"
+
+        # 1) Home 탭 수집
+        page.goto(navermap_url, timeout=15000, wait_until="domcontentloaded")
+        page.wait_for_timeout(random.randint(1000, 1500))
+
+        for selector in ["text=펼쳐보기", "text=영업시간", "[aria-expanded='false']"]:
+            try:
+                loc = page.locator(selector)
+                for i in range(min(loc.count(), 2)):
+                    loc.nth(i).click(timeout=600)
+                    page.wait_for_timeout(200)
+            except Exception:
+                pass
+
+        home_text = page.inner_text("body")
+        home_html = page.content()
+
+        # 2) Information 탭 수집
+        info_text, info_html = "", ""
+        try:
+            page.goto(f"https://m.place.naver.com/hospital/{place_id}/information", timeout=12000, wait_until="domcontentloaded")
+            page.wait_for_timeout(random.randint(800, 1200))
+            info_text = page.inner_text("body")
+            info_html = page.content()
+        except Exception:
+            pass
+
+        return {
+            'home_text': home_text,
+            'info_text': info_text,
+            'home_html': home_html,
+            'info_html': info_html,
+            'map_url': navermap_url
+        }
+
+    except Exception as e:
+        short_err = str(e).split('Call log:')[0].strip()
+        print(f"      ❌ [접속 오류] {short_err}")
+        return None
+
+# ---------------------------------------------------------------------------
+# 6. 메인 실행 루프
+# ---------------------------------------------------------------------------
+def main():
+    LIMIT = 50
+    print("\n" + "=" * 70)
+    print(f"🏥 [병원 크롤러 가동] Cloudflare D1 대상 타겟 병원 {LIMIT}개 조회 중...")
+    print("=" * 70)
+
+    sql_select = f"""
+        SELECT id, name, address 
+        FROM hospitals 
+        WHERE (description IS NULL OR updated_at < datetime('now', '-30 days')) 
+        ORDER BY updated_at ASC LIMIT {LIMIT}
+    """
+    hospitals = execute_d1_query(sql_select)
+
+    if not hospitals:
+        print("🎉 모든 병원 데이터가 최신 상태입니다.")
+        return
+
+    print(f"🚀 총 {len(hospitals)}개 타겟 병원 정밀 수집 시작.\n")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--disable-infobars"]
+        )
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+            viewport={"width": 390, "height": 844},
+            java_script_enabled=True
+        )
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        """)
+
+        page = context.new_page()
+        page.route("**/*", lambda route: route.abort()
+                   if route.request.resource_type in ["image", "media", "font"]
+                   else route.continue_())
+
+        for idx, h in enumerate(hospitals, 1):
+            h_id = h["id"]
+            h_name = h["name"]
+            h_addr = h.get("address", "")
+
+            print(f"\n[{idx:02d}/{len(hospitals):02d}] 🏥 병원: {h_name} | ID: {h_id[:10]}...")
+            print(f"    📍 등록 주소: {h_addr if h_addr else '주소 정보 없음'}")
+
+            query_list = build_search_queries(h_name, h_addr)
+            crawl_res = None
+
+            for step, query in enumerate(query_list, 1):
+                print(f"    🔍 [시도 {step}/{len(query_list)}] '{query}' 검색 중...")
+                crawl_res = crawl_naver_place(query, h_name, h_addr, page)
+                if crawl_res:
+                    print(f"    🎯 매칭 완료 (URL: {crawl_res['map_url']})")
+                    break
+                if step < len(query_list):
+                    time.sleep(random.uniform(1.0, 1.8))
+
+            if crawl_res:
+                flags = analyze_hospital_data(
+                    crawl_res['home_text'],
+                    crawl_res['info_text'],
+                    crawl_res['home_html'],
+                    crawl_res['info_html'],
+                    h_name
+                )
+
+                badge_map = {
+                    'has_parking': '주차', 'has_night': '야간진료', 'has_365': '365일',
+                    'has_chuna': '추나', 'has_yakchim': '약침', 'is_cheopyak': '첩약',
+                    'has_ward': '입원실', 'is_traffic_acc': '교통사고', 'is_silbi': '실비/도수'
+                }
+                active_badges = [label for k, label in badge_map.items() if flags.get(k) == 1]
+
+                desc_preview = flags['description'][:45].replace('\n', ' ') + "..." if flags['description'] else "미등록"
+                biz_lines = flags['business_hours'].split('\n') if flags['business_hours'] else []
+                biz_summary = f"{biz_lines[0]} 외 {len(biz_lines)-1}개 요일" if len(biz_lines) > 1 else (biz_lines[0] if biz_lines else "미등록")
+
+                print("    📊 [추출 분석 리포트]")
+                print(f"      ├─ 엔진 구분  : {flags['_parser_source']}")
+                print(f"      ├─ 종별 분류  : {flags['is_hanbang']}")
+                print(f"      ├─ 진료시간   : {biz_summary}")
+                print(f"      ├─ 점심시간   : {flags['lunch_time'] or '미등록'}")
+                print(f"      ├─ 상세소개   : {desc_preview} ({len(flags['description']) if flags['description'] else 0}자)")
+                print(f"      └─ 활성 태그  : {', '.join(active_badges) if active_badges else '없음'}")
+
+                sql = """
+                    UPDATE hospitals SET
+                        description = COALESCE(?, description),
+                        navermap_url = ?,
+                        is_silbi = ?,
+                        has_chuna = ?,
+                        has_night = ?,
+                        has_365 = ?,
+                        has_yakchim = ?,
+                        is_cheopyak = ?,
+                        has_parking = ?,
+                        has_ward = ?,
+                        is_traffic_acc = ?,
+                        business_hours = COALESCE(?, business_hours),
+                        lunch_time = COALESCE(?, lunch_time),
+                        is_hanbang = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                """
+                params = [
+                    flags['description'],
+                    crawl_res['map_url'],
+                    flags['is_silbi'],
+                    flags['has_chuna'],
+                    flags['has_night'],
+                    flags['has_365'],
+                    flags['has_yakchim'],
+                    flags['is_cheopyak'],
+                    flags['has_parking'],
+                    flags['has_ward'],
+                    flags['is_traffic_acc'],
+                    flags['business_hours'],
+                    flags['lunch_time'],
+                    flags['is_hanbang'],
+                    h_id
+                ]
+                execute_d1_query(sql, params)
+                print("    💾 [D1 저장 완료] 고밀도 병원 정보 갱신 성공")
+            else:
+                fallback_type = "한방" if ("한의원" in h_name or "한방병원" in h_name) else "양방"
+                execute_d1_query(
+                    "UPDATE hospitals SET description = COALESCE(description, 'N/A'), is_hanbang = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    [fallback_type, h_id]
+                )
+                print(f"    ⚠️ [수집 제외] 검색 결과 부재 -> 'N/A' (구분: {fallback_type}) 처리")
+
+            sleep_sec = random.uniform(2.0, 3.5)
+            print(f"    ⏳ (안티봇 대기 {sleep_sec:.1f}초)")
+            time.sleep(sleep_sec)
+            print("-" * 70)
+
+        browser.close()
+
+    print("\n" + "=" * 70)
+    print("✨ [크롤러 완료] 50개 병원의 정밀 데이터 갱신 및 DB 저장이 정상 종료되었습니다.")
+    print("=" * 70)
+
+if __name__ == "__main__":
+    main()
