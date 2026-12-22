@@ -7,11 +7,15 @@ import requests
 from playwright.sync_api import sync_playwright
 
 # ---------------------------------------------------------------------------
-# 1. 환경 변수 및 Cloudflare D1 설정
+# 1. 환경 변수 및 Cloudflare D1 / Gemini 설정
 # ---------------------------------------------------------------------------
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_DATABASE_ID = os.environ.get("CF_DATABASE_ID", "").strip()
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MAX_RETRIES = max(1, int(os.environ.get("GEMINI_MAX_RETRIES", "3")))
 
 D1_API_URL = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_DATABASE_ID}/query"
 HEADERS = {
@@ -35,6 +39,23 @@ def execute_d1_query(sql, params=None):
     except Exception as e:
         print(f"      ❌ [D1 예외] 통신 에러: {e}")
     return None
+
+def execute_d1_write(sql, params=None):
+    if params is None:
+        params = []
+    payload = {"sql": sql, "params": params}
+    try:
+        res = requests.post(D1_API_URL, headers=HEADERS, json=payload, timeout=20)
+        if res.status_code == 200:
+            data = res.json()
+            if data.get("success"):
+                return True
+            print(f"      ❌ [D1 쓰기 실패] {data.get('errors')}")
+        else:
+            print(f"      ❌ [D1 쓰기 HTTP {res.status_code}] {res.text[:200]}")
+    except Exception as e:
+        print(f"      ❌ [D1 쓰기 예외] {e}")
+    return False
 
 # ---------------------------------------------------------------------------
 # 2. 검색 쿼리 빌더 & 지역 매칭 검증기
@@ -380,6 +401,119 @@ def analyze_hospital_data(home_text, info_text, home_html, info_html, name=""):
     return flags
 
 # ---------------------------------------------------------------------------
+# 4-1. Gemini 구조화 정제 (지수 백오프 재시도 + 규칙 기반 폴백)
+# ---------------------------------------------------------------------------
+GEMINI_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "is_hanbang": {"type": "STRING", "enum": ["한방", "한양방", "양방"]},
+        "business_hours": {"type": "STRING", "nullable": True},
+        "lunch_time": {"type": "STRING", "nullable": True},
+        "description": {"type": "STRING", "nullable": True},
+        "is_silbi": {"type": "INTEGER"},
+        "has_chuna": {"type": "INTEGER"},
+        "has_night": {"type": "INTEGER"},
+        "has_365": {"type": "INTEGER"},
+        "has_yakchim": {"type": "INTEGER"},
+        "is_cheopyak": {"type": "INTEGER"},
+        "has_parking": {"type": "INTEGER"},
+        "has_ward": {"type": "INTEGER"},
+        "is_traffic_acc": {"type": "INTEGER"},
+    },
+    "required": [
+        "is_hanbang", "business_hours", "lunch_time", "description",
+        "is_silbi", "has_chuna", "has_night", "has_365",
+        "has_yakchim", "is_cheopyak", "has_parking", "has_ward", "is_traffic_acc"
+    ],
+}
+
+def refine_hospital_data_with_gemini(name, address, home_text, info_text, fallback_flags):
+    if not GEMINI_API_KEY:
+        return fallback_flags
+
+    clipped_home = (home_text or "")[:3500]
+    clipped_info = (info_text or "")[:3500]
+    if not clipped_home and not clipped_info:
+        return fallback_flags
+
+    prompt = (
+        "너는 대한민국 의료기관 디렉토리(find.haniw.com) 데이터 편집자다.\n"
+        "아래 크롤링 원문만 근거로 병원 정보를 깔끔하게 정리해 JSON으로만 답하라. 원문에 없는 사실 추측·창작 금지.\n"
+        "- business_hours: '월요일: 09:00 ~ 18:00' 형태의 줄바꿈 문자열(없으면 null)\n"
+        "- lunch_time: '13:00 ~ 14:00' 형태(없으면 null)\n"
+        "- description: 소개 1~2문장 + 필요 시 [주요 진료], [편의시설], [주차안내], [오시는길]을 간결히 나열\n"
+        "- 플래그(is_silbi, has_chuna, has_night, has_365, has_yakchim, is_cheopyak, has_parking, has_ward, is_traffic_acc)는 0 또는 1\n"
+        f"병원명: {name}\n주소: {address or '미상'}\n"
+        f"[초안참고] is_hanbang={fallback_flags.get('is_hanbang')}, lunch={fallback_flags.get('lunch_time')}\n"
+        f"[홈텍스트]\n{clipped_home}\n[정보텍스트]\n{clipped_info}"
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "responseSchema": GEMINI_RESPONSE_SCHEMA,
+        },
+    }
+
+    for attempt in range(1, GEMINI_MAX_RETRIES + 1):
+        try:
+            res = requests.post(url, headers=headers, json=payload, timeout=25)
+            if res.status_code == 200:
+                data = res.json()
+                raw_text = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                parsed = json.loads(raw_text)
+
+                merged = dict(fallback_flags)
+                if parsed.get("is_hanbang") in ("한방", "한양방", "양방"):
+                    merged["is_hanbang"] = parsed["is_hanbang"]
+                if parsed.get("business_hours"):
+                    merged["business_hours"] = str(parsed["business_hours"]).strip()
+                if parsed.get("lunch_time"):
+                    merged["lunch_time"] = str(parsed["lunch_time"]).strip()
+                if parsed.get("description"):
+                    merged["description"] = str(parsed["description"]).strip()
+
+                for k in (
+                    "is_silbi", "has_chuna", "has_night", "has_365",
+                    "has_yakchim", "is_cheopyak", "has_parking", "has_ward", "is_traffic_acc"
+                ):
+                    if k in parsed:
+                        merged[k] = 1 if int(parsed[k]) == 1 else 0
+
+                merged["_parser_source"] = f"{fallback_flags.get('_parser_source')} + Gemini ({GEMINI_MODEL})"
+                return merged
+
+            if res.status_code in (429, 500, 502, 503, 504):
+                wait = min(20.0, (2 ** attempt) + random.uniform(0.3, 1.2))
+                print(f"      ↻ [Gemini 재시도 {attempt}/{GEMINI_MAX_RETRIES}] HTTP {res.status_code} -> {wait:.1f}초 대기")
+                time.sleep(wait)
+                continue
+
+            print(f"      ⚠️ [Gemini 비재시도 오류] HTTP {res.status_code} -> 폴백 사용")
+            return fallback_flags
+        except Exception as e:
+            if attempt < GEMINI_MAX_RETRIES:
+                wait = min(20.0, (2 ** attempt) + random.uniform(0.3, 1.2))
+                print(f"      ↻ [Gemini 재시도 {attempt}/{GEMINI_MAX_RETRIES}] {type(e).__name__} -> {wait:.1f}초 대기")
+                time.sleep(wait)
+            else:
+                print(f"      ⚠️ [Gemini 최종 실패] {type(e).__name__} -> 폴백 사용")
+
+    return fallback_flags
+
+# ---------------------------------------------------------------------------
 # 5. Playwright 수집 엔진
 # ---------------------------------------------------------------------------
 def crawl_naver_place(query, target_name, target_address, page):
@@ -507,6 +641,9 @@ def main():
                     crawl_res['info_html'],
                     h_name
                 )
+                flags = refine_hospital_data_with_gemini(
+                    h_name, h_addr, crawl_res['home_text'], crawl_res['info_text'], flags
+                )
 
                 badge_map = {
                     'has_parking': '주차', 'has_night': '야간진료', 'has_365': '365일',
@@ -563,15 +700,15 @@ def main():
                     flags['is_hanbang'],
                     h_id
                 ]
-                execute_d1_query(sql, params)
-                print("    💾 [D1 저장 완료] 고밀도 병원 정보 갱신 성공")
+                if execute_d1_write(sql, params):
+                    print("    💾 [D1 저장 완료] 고밀도 병원 정보 갱신 성공")
             else:
                 fallback_type = "한방" if ("한의원" in h_name or "한방병원" in h_name) else "양방"
-                execute_d1_query(
+                if execute_d1_write(
                     "UPDATE hospitals SET description = COALESCE(description, 'N/A'), is_hanbang = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                     [fallback_type, h_id]
-                )
-                print(f"    ⚠️ [수집 제외] 검색 결과 부재 -> 'N/A' (구분: {fallback_type}) 처리")
+                ):
+                    print(f"    ⚠️ [수집 제외] 검색 결과 부재 -> 'N/A' (구분: {fallback_type}) 처리")
 
             sleep_sec = random.uniform(2.0, 3.5)
             print(f"    ⏳ (안티봇 대기 {sleep_sec:.1f}초)")
