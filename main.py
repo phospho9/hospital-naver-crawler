@@ -427,6 +427,41 @@ GEMINI_RESPONSE_SCHEMA = {
     ],
 }
 
+def _normalize_escaped_newlines(text):
+    if text is None:
+        return None
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    # JSON 문자열에서 이중 이스케이프된 \n / \t 복원 (실제 줄바꿈은 보존)
+    s = s.replace("\\n", "\n").replace("\\t", " ")
+    return s
+
+def normalize_gemini_time_range(text):
+    if not text:
+        return None
+    s = _normalize_escaped_newlines(text)
+    # 시각 범위(HH:MM - HH:MM, 9:00–18:00 등)만 ' ~ '로 통일 (전화번호/층수/날짜 보호)
+    s = re.sub(
+        r'(\d{1,2}:\d{2})\s*[~\-–—~]+\s*(\d{1,2}:\d{2})',
+        r'\1 ~ \2',
+        s,
+    )
+    lines = [re.sub(r'[ \t]+', ' ', line).strip() for line in s.split("\n")]
+    lines = [line for line in lines if line]
+    return "\n".join(lines) if lines else None
+
+def normalize_gemini_description(text):
+    if not text:
+        return None
+    s = _normalize_escaped_newlines(text)
+    s = re.sub(
+        r'(\d{1,2}:\d{2})\s*[~\-–—~]+\s*(\d{1,2}:\d{2})',
+        r'\1 ~ \2',
+        s,
+    )
+    lines = [re.sub(r'[ \t]+', ' ', line).strip() for line in s.split("\n")]
+    lines = [line for line in lines if line]
+    return "\n".join(lines) if lines else None
+
 def refine_hospital_data_with_gemini(name, address, home_text, info_text, fallback_flags):
     if not GEMINI_API_KEY:
         return fallback_flags
@@ -478,12 +513,18 @@ def refine_hospital_data_with_gemini(name, address, home_text, info_text, fallba
                 merged = dict(fallback_flags)
                 if parsed.get("is_hanbang") in ("한방", "한양방", "양방"):
                     merged["is_hanbang"] = parsed["is_hanbang"]
-                if parsed.get("business_hours"):
-                    merged["business_hours"] = str(parsed["business_hours"]).strip()
-                if parsed.get("lunch_time"):
-                    merged["lunch_time"] = str(parsed["lunch_time"]).strip()
-                if parsed.get("description"):
-                    merged["description"] = str(parsed["description"]).strip()
+
+                norm_hours = normalize_gemini_time_range(parsed.get("business_hours"))
+                if norm_hours:
+                    merged["business_hours"] = norm_hours
+
+                norm_lunch = normalize_gemini_time_range(parsed.get("lunch_time"))
+                if norm_lunch:
+                    merged["lunch_time"] = norm_lunch
+
+                norm_desc = normalize_gemini_description(parsed.get("description"))
+                if norm_desc:
+                    merged["description"] = norm_desc
 
                 for k in (
                     "is_silbi", "has_chuna", "has_night", "has_365",
