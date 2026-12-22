@@ -722,4 +722,4 @@ def main():
     print("=" * 70)
 
 if __name__ == "__main__":
-    print(f"🔑 [Gemini 상태] 활성화: {bool(GEMINI_API_KEY)} | 모델: {GEMINI_MODEL}")
+    main() 
