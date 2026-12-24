@@ -481,12 +481,14 @@ def refine_hospital_data_with_gemini(name, address, home_text, info_text, fallba
     if not clipped_home and not clipped_info:
         return fallback_flags
 
+
     prompt = (
         "너는 대한민국 의료기관 디렉토리(find.haniw.com) 데이터 편집자다.\n"
         "아래 크롤링 원문만 근거로 병원 정보를 깔끔하게 정리해 JSON으로만 답하라. 원문에 없는 사실 추측·창작 금지.\n"
-        "- business_hours: '월요일: 09:00 ~ 18:00' 형태의 줄바꿈 문자열(없으면 null)\n"
+        "- business_hours: '**월요일:** 09:00 ~ 18:00' 형태의 줄바꿈 문자열(없으면 null)\n"
         "- lunch_time: '13:00 ~ 14:00' 형태(없으면 null)\n"
-        "- description: 소개 1~2문장 + 필요 시 [주요 진료], [편의시설], [주차안내], [오시는길]을 간결히 나열\n"
+        "- description: 소개 1~2문장 + 필요 시 [주요 진료], [편의시설], [주차안내], [오시는길]을 간결히 나열. "
+        "핵심 소제목([주요 진료] 등)과 진료시간·휴진일·전화번호 같은 중요 정보는 마크다운 볼드(**텍스트**)로 가볍게 강조하고 줄바꿈(\\n)으로 구분할 것\n"
         "- 플래그(is_silbi, has_chuna, has_night, has_365, has_yakchim, is_cheopyak, has_parking, has_ward, is_traffic_acc)는 0 또는 1\n"
         f"병원명: {name}\n주소: {address or '미상'}\n"
         f"[초안참고] is_hanbang={fallback_flags.get('is_hanbang')}, lunch={fallback_flags.get('lunch_time')}\n"
@@ -703,16 +705,22 @@ def main():
                 }
                 active_badges = [label for k, label in badge_map.items() if flags.get(k) == 1]
 
-                desc_preview = flags['description'][:45].replace('\n', ' ') + "..." if flags['description'] else "미등록"
-                biz_lines = flags['business_hours'].split('\n') if flags['business_hours'] else []
-                biz_summary = f"{biz_lines[0]} 외 {len(biz_lines)-1}개 요일" if len(biz_lines) > 1 else (biz_lines[0] if biz_lines else "미등록")
-
                 print("    📊 [추출 분석 리포트]")
                 print(f"      ├─ 엔진 구분  : {flags['_parser_source']}")
                 print(f"      ├─ 종별 분류  : {flags['is_hanbang']}")
-                print(f"      ├─ 진료시간   : {biz_summary}")
+                if flags['business_hours']:
+                    print("      ├─ 진료시간   :")
+                    for line in flags['business_hours'].split('\n'):
+                        print(f"      │   {line}")
+                else:
+                    print("      ├─ 진료시간   : 미등록")
                 print(f"      ├─ 점심시간   : {flags['lunch_time'] or '미등록'}")
-                print(f"      ├─ 상세소개   : {desc_preview} ({len(flags['description']) if flags['description'] else 0}자)")
+                if flags['description']:
+                    print(f"      ├─ 상세소개   : ({len(flags['description'])}자)")
+                    for line in flags['description'].split('\n'):
+                        print(f"      │   {line}")
+                else:
+                    print("      ├─ 상세소개   : 미등록 (0자)")
                 print(f"      └─ 활성 태그  : {', '.join(active_badges) if active_badges else '없음'}")
 
                 sql = """
@@ -773,4 +781,4 @@ def main():
     print("=" * 70)
 
 if __name__ == "__main__":
-    main() 
+    main()
