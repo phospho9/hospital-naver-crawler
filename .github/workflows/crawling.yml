@@ -2,7 +2,7 @@ name: Daily Naver Place Crawler
 
 on:
   schedule:
-    - cron: '15 */2 * * *'
+    - cron: '15 * * * *'
   workflow_dispatch:
 
 concurrency:
