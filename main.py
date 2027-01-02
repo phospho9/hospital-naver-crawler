@@ -4,6 +4,9 @@ import time
 import json
 import random
 import requests
+from difflib import SequenceMatcher
+from html import unescape as _html_unescape
+from typing import NamedTuple
 from playwright.sync_api import sync_playwright
 
 # ---------------------------------------------------------------------------
@@ -60,6 +63,18 @@ def execute_d1_write(sql, params=None):
 # ---------------------------------------------------------------------------
 # 2. 검색 쿼리 빌더 & 지역 매칭 검증기
 # ---------------------------------------------------------------------------
+PROVINCE_MAP = {
+    "서울특별시": "서울", "부산광역시": "부산", "대구광역시": "대구",
+    "인천광역시": "인천", "광주광역시": "광주", "대전광역시": "대전",
+    "울산광역시": "울산", "세종특별자치시": "세종", "경기도": "경기",
+    "강원특별자치도": "강원", "강원도": "강원",
+    "충청북도": "충북", "충청남도": "충남",
+    "전북특별자치도": "전북", "전라북도": "전북", "전라남도": "전남",
+    "경상북도": "경북", "경상남도": "경남",
+    "제주특별자치도": "제주",
+}
+SHORT_PROVINCES = set(PROVINCE_MAP.values())
+
 def normalize_hospital_name(name):
     clean = re.sub(r'\(주\)|\(유\)|(의료|재단|사단)?법인|(?:[가-힣]+)?의료재단|(?:[가-힣]+)?재단', '', name)
     return re.sub(r'\s+', ' ', clean).strip()
@@ -72,17 +87,7 @@ def build_search_queries(name, address):
     city_gun = addr_parts[1] if len(addr_parts) > 1 else ""
     dong_eup = addr_parts[2] if len(addr_parts) > 2 else ""
 
-    prov_map = {
-        "서울특별시": "서울", "부산광역시": "부산", "대구광역시": "대구",
-        "인천광역시": "인천", "광주광역시": "광주", "대전광역시": "대전",
-        "울산광역시": "울산", "세종특별자치시": "세종", "경기도": "경기",
-        "강원특별자치도": "강원", "강원도": "강원",
-        "충청북도": "충북", "충청남도": "충남",
-        "전북특별자치도": "전북", "전라북도": "전북", "전라남도": "전남",
-        "경상북도": "경북", "경상남도": "경남",
-        "제주특별자치도": "제주",
-    }
-    short_prov = prov_map.get(province, re.sub(r'(특별자치시|특별자치도|특별시|광역시|도)$', '', province))
+    short_prov = PROVINCE_MAP.get(province, re.sub(r'(특별자치시|특별자치도|특별시|광역시|도)$', '', province))
 
     queries = []
     if short_prov and city_gun:
@@ -98,29 +103,167 @@ def build_search_queries(name, address):
     seen = set()
     return [q for q in queries if q and not (q in seen or seen.add(q))]
 
-def extract_region_tokens(address):
-    """주소에서 오매칭 검증용 핵심 행정구역 토큰 추출"""
+# ---------------------------------------------------------------------------
+# 2-1. 오매칭 방지 가드 (플레이스 실신원 ↔ D1 대상 병원 최종 대조 · 순수 함수)
+# ---------------------------------------------------------------------------
+NAME_SIMILARITY_THRESHOLD = 0.8
+
+_PHONE_SEARCH_RE = re.compile(
+    r'(?<!\d)(?:'
+    r'050\d[-.\s]\d{3,4}[-.\s]\d{4}'
+    r'|0\d{1,2}[-.\s]\d{3,4}[-.\s]\d{4}'
+    r'|0\d{9,10}'
+    r'|1[5-9]\d{2}[-.\s]\d{4}'
+    r'|1[5-9]\d{2}\d{4}'
+    r')(?!\d)'
+)
+
+
+def normalize_place_name(name):
+    """상호명 대조용 정규화: 법인 표기·기호·공백·지점 접미어 제거"""
+    if not name:
+        return ''
+    s = normalize_hospital_name(str(name))
+    s = re.sub(r'\(의\)|\(사\)|\(재\)|㈜|㈲|주식회사|유한회사|유한책임회사', '', s)
+    s = re.sub(r'[\s\W_]+', '', s)
+    # 지점 표기 제거 (예: '생명마루한의원안산점' -> '생명마루한의원')
+    s = re.sub(
+        r'^(.+?(?:의원|한의원|병원|한방병원|요양병원|치과병원|치과의원|의료원|보건소|센터|클리닉|약국))'
+        r'[가-힣A-Za-z0-9]{1,6}(?:점|분원|별관)$',
+        r'\1', s
+    )
+    return s
+
+
+def names_match(target_name, fetched_name):
+    """상호명 일치/강한 겹침 판정 (무관한 이름은 절대 통과되지 않게)"""
+    a = normalize_place_name(target_name)
+    b = normalize_place_name(fetched_name)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 4 and shorter in longer:
+        return True
+    return SequenceMatcher(None, a, b).ratio() >= NAME_SIMILARITY_THRESHOLD
+
+
+def normalize_phone_digits(phone):
+    """전화번호에서 숫자만 남김 (첫 번째 전화번호 토큰 기준)"""
+    if not phone:
+        return ''
+    s = str(phone)
+    m = _PHONE_SEARCH_RE.search(s)
+    if m:
+        return re.sub(r'\D', '', m.group(0))
+    return re.sub(r'\D', '', s)
+
+
+def phones_match(target_phone, fetched_phone):
+    """양쪽 전화번호가 모두 있을 때 전체 자리 또는 끝 8자리 이상 일치하면 같은 번호"""
+    a = normalize_phone_digits(target_phone)
+    b = normalize_phone_digits(fetched_phone)
+    if len(a) < 7 or len(b) < 7:
+        return False
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= 8 and longer.endswith(shorter)
+
+
+def find_phone_in_text(text):
+    if not text:
+        return ''
+    m = _PHONE_SEARCH_RE.search(str(text))
+    return m.group(0).strip() if m else ''
+
+
+def _shorten_province(part):
+    if not part:
+        return ''
+    p = str(part).strip().strip(',')
+    if p in PROVINCE_MAP:
+        return PROVINCE_MAP[p]
+    if p in SHORT_PROVINCES:
+        return p
+    if len(p) >= 2 and re.search(r'(특별자치시|특별자치도|특별시|광역시|도)$', p):
+        short = re.sub(r'(특별자치시|특별자치도|특별시|광역시|도)$', '', p)
+        return short if len(short) >= 2 else ''
+    return ''
+
+
+def extract_region_profile(address):
+    """주소 문자열에서 시도 / 시·군·구 / 동·읍·면 토큰을 분리"""
+    profile = {'sido': '', 'districts': [], 'neighborhoods': []}
     if not address:
-        return []
+        return profile
+    text = str(address).strip()
+    parts = text.split()
+    if not parts:
+        return profile
+    profile['sido'] = _shorten_province(parts[0].strip(','))
+    for part in parts[1:4]:
+        clean_part = part.strip(',()')
+        if len(clean_part) >= 2 and re.search(r'(시|군|구)$', clean_part):
+            tok = re.sub(r'(특별자치시|특별시|광역시|시|군|구)$', '', clean_part)
+            if len(tok) >= 2:
+                candidate = tok
+            else:
+                # '중구'·'동구'처럼 한 글자 지명은 구 접미어를 포함해 통째로 유지(오탐 방지)
+                candidate = clean_part
+            if candidate != profile['sido'] and candidate not in profile['districts']:
+                profile['districts'].append(candidate)
+    for m in re.finditer(r'(?:\(|,|\s)([가-힣]{1,5}(?:동|읍|면))(?=[,\s\)]|$)', text):
+        raw = m.group(1)
+        tok = re.sub(r'(동|읍|면)$', '', raw)
+        candidate = tok if len(tok) >= 2 else raw
+        if candidate not in profile['neighborhoods']:
+            profile['neighborhoods'].append(candidate)
+    return profile
+
+
+def extract_region_tokens(address):
+    """주소에서 오매칭 검증·후보 점수용 핵심 행정구역 토큰 추출 (시도 + 시·군·구 + 동·읍·면)"""
+    profile = extract_region_profile(address)
     tokens = []
-    for part in address.split()[:3]:
-        clean = re.sub(r'(특별자치시|특별자치도|특별시|광역시|시|군|구|읍|면|동)$', '', part)
-        if len(clean) >= 2:
-            tokens.append(clean)
+    if profile['sido']:
+        tokens.append(profile['sido'])
+    tokens.extend(profile['districts'])
+    tokens.extend(profile['neighborhoods'])
     return tokens
 
-def pick_best_place_id(html_content, target_name, target_address):
-    """검색 결과 HTML에서 병원명과 지역이 일치하는 최적의 Place ID 선택"""
-    candidates = re.findall(r'(?:hospital/|place/|data-id=")(\d{7,11})', html_content)
-    if not candidates:
+
+def region_matches(target_address, fetched_address):
+    """대상 주소의 시·군·구/동·읍·면 토큰이 수집한 주소(또는 텍스트)에 최소 1개 존재하는지 검사"""
+    if not target_address or not fetched_address:
+        return False
+    target_profile = extract_region_profile(target_address)
+    tokens = target_profile['districts'] + target_profile['neighborhoods']
+    if not tokens:
+        return False
+    fetched_text = re.sub(r'\s+', '', str(fetched_address))
+    if not fetched_text:
+        return False
+    fetched_profile = extract_region_profile(fetched_address)
+    ts, fs = target_profile['sido'], fetched_profile['sido']
+    if ts and fs and ts != fs and ts not in fs and fs not in ts:
+        # 시도가 명확히 다르면 동명 시·군·구 오탐 방지
+        return False
+    return any(tok in fetched_text for tok in tokens)
+
+
+def pick_best_place_id(html_content, target_name, target_address, exclude_ids=None):
+    """검색 결과 HTML에서 병원명과 지역이 일치하는 최적의 Place ID 선택.
+    후보가 1개여도 점수 계산을 건너뛰지 않으며, 최종 신원 검증은 verify_place_match가 담당한다."""
+    candidates = re.findall(r'(?:hospital/|place/|data-id=")(\d{7,11})', html_content or '')
+    excluded = set(exclude_ids or ())
+    unique_ids = [pid for pid in dict.fromkeys(candidates) if pid not in excluded]
+    if not unique_ids:
         return None
 
-    unique_ids = list(dict.fromkeys(candidates))
-    if len(unique_ids) == 1:
-        return unique_ids[0]
-
     region_tokens = extract_region_tokens(target_address)
-    clean_target = normalize_hospital_name(target_name).replace(" ", "")
+    clean_target = normalize_place_name(target_name)
 
     best_id = unique_ids[0]
     best_score = -1
@@ -130,7 +273,7 @@ def pick_best_place_id(html_content, target_name, target_address):
         if idx == -1:
             continue
         snippet = re.sub(r'<[^>]+>', ' ', html_content[max(0, idx - 300):idx + 400])
-        snippet_compact = snippet.replace(" ", "")
+        snippet_compact = re.sub(r'[\s\W_]+', '', snippet)
 
         score = 0
         if clean_target and clean_target in snippet_compact:
@@ -144,6 +287,229 @@ def pick_best_place_id(html_content, target_name, target_address):
             best_id = pid
 
     return best_id
+
+
+def _extract_meta_content(html_content, prop):
+    if not html_content:
+        return ''
+    patterns = (
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]*?content=["\']([^"\']*)["\']',
+        rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]*?(?:property|name)=["\']{re.escape(prop)}["\']',
+    )
+    for pat in patterns:
+        m = re.search(pat, html_content, re.IGNORECASE | re.DOTALL)
+        if m:
+            return _html_unescape(m.group(1)).strip()
+    return ''
+
+
+def _clean_meta_title(raw):
+    if not raw:
+        return ''
+    s = re.sub(r'[\x00-\x1f\x7f]+', ' ', str(raw))
+    s = _html_unescape(s).strip()
+    s = re.sub(r'\s*(?::|\||-)\s*네이버.*$', '', s).strip()
+    s = re.sub(r'\s*-\s*Naver.*$', '', s, flags=re.IGNORECASE).strip()
+    return s
+
+
+def _first_str_field(obj, fields):
+    if not isinstance(obj, dict):
+        return ''
+    for field in fields:
+        val = obj.get(field)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ('none', 'null'):
+            return val.strip()
+        if isinstance(val, dict):
+            for sub in ('name', 'value', 'text', 'phone', 'tel', 'number', 'roadAddress', 'address', 'jibunAddress', 'fullAddress'):
+                sub_val = val.get(sub)
+                if isinstance(sub_val, str) and sub_val.strip() and sub_val.strip().lower() not in ('none', 'null'):
+                    return sub_val.strip()
+    return ''
+
+
+def extract_identity_from_apollo_state(state):
+    """Apollo 상태에서 메인 장소(PlaceDetailBase 등)의 실제 상호·전화·주소 추출"""
+    identity = {'name': '', 'phone': '', 'address': ''}
+    if not isinstance(state, dict) or not state:
+        return identity
+
+    candidates = []
+    # 1) placeDetail(...) -> base.__ref (메인 장소 기본객체)
+    for key, val in state.items():
+        if not isinstance(val, dict):
+            continue
+        if 'placeDetail(' in str(key) or val.get('__typename') == 'PlaceDetail':
+            base_ref = val.get('base')
+            if isinstance(base_ref, dict) and base_ref.get('__ref'):
+                base = state.get(base_ref['__ref'])
+                if isinstance(base, dict):
+                    candidates.append(base)
+    # 2) PlaceDetailBase / PlaceBase / HospitalBase 등 기본객체 키
+    for key, val in state.items():
+        if not isinstance(val, dict):
+            continue
+        typename = str(val.get('__typename') or '')
+        if str(key).startswith(('PlaceDetailBase:', 'PlaceBase:', 'HospitalBase:', 'Hospital:', 'Place:')) or typename in (
+            'PlaceDetailBase', 'PlaceBase', 'HospitalBase'
+        ):
+            if val not in candidates:
+                candidates.append(val)
+
+    for obj in candidates:
+        if not identity['name']:
+            identity['name'] = _first_str_field(obj, ('name', 'fullName', 'title', 'placeName', 'koName'))
+        if not identity['phone']:
+            identity['phone'] = _first_str_field(obj, ('phone', 'phoneInfo', 'tel', 'telephone', 'phoneNumber', 'virtualPhone'))
+        if not identity['address']:
+            addrs = []
+            for field in ('roadAddress', 'fullAddress', 'address', 'jibunAddress', 'addressInfo', 'addr', 'koRoadAddress'):
+                val = _first_str_field(obj, (field,))
+                if val and val not in addrs:
+                    addrs.append(val)
+            identity['address'] = ' | '.join(addrs)
+        if all(identity.values()):
+            break
+    return identity
+
+
+def extract_place_identity_from_html(html_content):
+    """플레이스 HTML 한 장에서 신원 추출 (Apollo 우선 → og:title/og:description 폴백)"""
+    identity = {'name': '', 'phone': '', 'address': ''}
+    if not html_content:
+        return identity
+    apollo = extract_apollo_objects(html_content)
+    if apollo:
+        from_apollo = extract_identity_from_apollo_state(apollo)
+        for k in identity:
+            if from_apollo.get(k):
+                identity[k] = from_apollo[k]
+
+    if not identity['name']:
+        og_title = _extract_meta_content(html_content, 'og:title')
+        if og_title:
+            identity['name'] = _clean_meta_title(og_title)
+        else:
+            m = re.search(r'<title[^>]*>(.*?)</title>', html_content, re.IGNORECASE | re.DOTALL)
+            if m:
+                identity['name'] = _clean_meta_title(m.group(1))
+
+    og_desc = _extract_meta_content(html_content, 'og:description') or _extract_meta_content(html_content, 'description')
+    if not identity['phone'] and og_desc:
+        identity['phone'] = find_phone_in_text(og_desc)
+    if not identity['address'] and og_desc:
+        identity['address'] = og_desc
+    return identity
+
+
+def extract_place_identity_from_raw_text(raw_text):
+    """HTML 메타/Apollo로 못 채운 항목의 최후 폴백: 본문 텍스트 앞부분에서 전화번호·주소 단서 확보"""
+    identity = {'name': '', 'phone': '', 'address': ''}
+    if not raw_text:
+        return identity
+    text = str(raw_text)
+    identity['phone'] = find_phone_in_text(text)
+    identity['address'] = text[:2000]
+    return identity
+
+
+def extract_place_identity_from_pages(home_html='', info_html='', home_text='', info_text=''):
+    """홈·정보탭 HTML(Apollo·og 메타) 우선, 부족하면 본문 텍스트 앞부분으로 보완해 신원 병합"""
+    identity = {'name': '', 'phone': '', 'address': ''}
+    address_candidates = []
+    for html_content in (home_html, info_html):
+        if not html_content:
+            continue
+        part = extract_place_identity_from_html(html_content)
+        if not identity['name'] and part['name']:
+            identity['name'] = part['name']
+        if not identity['phone'] and part['phone']:
+            identity['phone'] = part['phone']
+        if part['address']:
+            address_candidates.append(part['address'])
+    for raw_text in (home_text, info_text):
+        if not raw_text:
+            continue
+        part = extract_place_identity_from_raw_text(raw_text)
+        if not identity['phone'] and part['phone']:
+            identity['phone'] = part['phone']
+        if part['address']:
+            address_candidates.append(part['address'])
+
+    seen = set()
+    ordered = []
+    for cand in address_candidates:
+        cand = str(cand).strip()
+        if cand and cand not in seen:
+            seen.add(cand)
+            ordered.append(cand)
+    identity['address'] = ' | '.join(ordered)
+    return identity
+
+
+def _coerce_place_identity(source):
+    """verify_place_match의 4번째 인자(신원 dict / Apollo dict / HTML / 원문 텍스트 / 리스트)를 신원 dict로 정규화"""
+    empty = {'name': '', 'phone': '', 'address': ''}
+    if source is None:
+        return empty
+    if isinstance(source, dict):
+        is_apollo_state = any(
+            str(k).startswith(('PlaceDetailBase:', 'PlaceBase:', 'HospitalBase:', 'placeDetail(')) for k in source
+        )
+        if not is_apollo_state and any(k in source for k in ('name', 'phone', 'address')):
+            return {
+                'name': str(source.get('name') or '').strip(),
+                'phone': str(source.get('phone') or '').strip(),
+                'address': str(source.get('address') or '').strip(),
+            }
+        return extract_identity_from_apollo_state(source)
+    if isinstance(source, (list, tuple)):
+        return extract_place_identity_from_pages(*source)
+    if isinstance(source, str):
+        if '<' in source:
+            return extract_place_identity_from_html(source)
+        return extract_place_identity_from_raw_text(source)
+    return empty
+
+
+class PlaceMatchResult(NamedTuple):
+    ok: bool
+    reason: str
+    matched_by: str
+    identity: dict
+
+
+def verify_place_match(target_name, target_address, target_phone, apollo_or_text_identity):
+    """수집한 네이버 플레이스가 D1 대상 병원과 '같은 곳'인지 최종 대조하는 순수 함수.
+
+    판정 규칙(우선순위):
+      1) 전화번호 일치(가장 강한 증거): 양쪽 전화번호의 숫자만 남겨 전체 또는 끝 8자리 이상이
+         일치하면 상호명 표기가 살짝 달라도(예: '생명마루한의원' vs '생명마루한의원 안산점') 통과.
+      2) 전화번호가 없거나 다르면: (상호명 일치) AND (지역 일치)를 모두 만족해야 통과.
+         - 상호명: 법인표기·기호·공백·지점 접미어 제거 후 완전 일치 / 포함(4자 이상) / 유사도 0.8 이상.
+         - 지역: 대상 주소의 시·군·구 또는 동·읍·면 토큰이 수집 주소(또는 본문 텍스트)에 최소 1개 존재
+           (시도가 명확히 다르면 다른 지역 동명 병원으로 보고 거절).
+      3) 수집한 신원을 하나도 해석할 수 없으면(빈 HTML 등) fail-closed로 거절한다.
+         오매칭으로 D1을 덮어쓰는 것보다 이번 갱신을 건너뛰는 편이 안전하다.
+    """
+    identity = _coerce_place_identity(apollo_or_text_identity)
+    fetched_name = (identity.get('name') or '').strip()
+    fetched_phone = (identity.get('phone') or '').strip()
+    fetched_address = (identity.get('address') or '').strip()
+
+    if not (fetched_name or fetched_phone or fetched_address):
+        return PlaceMatchResult(False, 'unparseable_identity', '', identity)
+
+    if target_phone and fetched_phone and phones_match(target_phone, fetched_phone):
+        return PlaceMatchResult(True, 'phone_match', 'phone', identity)
+
+    if not fetched_name:
+        return PlaceMatchResult(False, 'missing_fetched_name', '', identity)
+    if not names_match(target_name, fetched_name):
+        return PlaceMatchResult(False, 'name_mismatch', '', identity)
+    if not region_matches(target_address, fetched_address):
+        return PlaceMatchResult(False, 'region_mismatch', '', identity)
+    return PlaceMatchResult(True, 'name_and_region_match', 'name+region', identity)
 
 # ---------------------------------------------------------------------------
 # 3. 텍스트 정제 및 구조화 JSON 파서 (Home + Information 병합)
@@ -709,14 +1075,14 @@ def refine_hospital_data_with_gemini(name, address, home_text, info_text, fallba
 # ---------------------------------------------------------------------------
 # 5. Playwright 수집 엔진
 # ---------------------------------------------------------------------------
-def crawl_naver_place(query, target_name, target_address, page):
+def crawl_naver_place(query, target_name, target_address, page, target_phone='', exclude_ids=None):
     search_url = f"https://m.search.naver.com/search.naver?query={query}"
     try:
         page.goto(search_url, timeout=15000, wait_until="domcontentloaded")
         page.wait_for_timeout(random.randint(900, 1400))
 
         search_html = page.content()
-        place_id = pick_best_place_id(search_html, target_name, target_address)
+        place_id = pick_best_place_id(search_html, target_name, target_address, exclude_ids)
 
         if not place_id:
             print("      🔸 [ID 미탐지] 검색 결과 내 일치 Place ID 없음")
@@ -751,12 +1117,25 @@ def crawl_naver_place(query, target_name, target_address, page):
         except Exception:
             pass
 
+        identity = extract_place_identity_from_pages(home_html, info_html, home_text, info_text)
+        match = verify_place_match(target_name, target_address, target_phone, identity)
+        if not match.ok:
+            print(f"      ⚠️ [오매칭 차단] Place ID {place_id} 신원 불일치({match.reason}) → D1 덮어쓰기 건너뜀")
+            print(f"         · DB 대상 : {target_name} | {target_address or '주소 없음'} | {target_phone or '전화 없음'}")
+            fetched_preview = re.sub(r'\s+', ' ', identity.get('address') or '-')[:120]
+            print(f"         · 수집 신원: {identity.get('name') or '-'} | {fetched_preview} | {identity.get('phone') or '-'}")
+            return {'blocked': True, 'reason': match.reason, 'place_id': place_id, 'identity': identity}
+        print(f"      🛡️ [신원 검증 통과] 근거={match.matched_by} · 수집명={identity.get('name') or '-'} · 전화={identity.get('phone') or '-'}")
+
         return {
             'home_text': home_text,
             'info_text': info_text,
             'home_html': home_html,
             'info_html': info_html,
-            'map_url': navermap_url
+            'map_url': navermap_url,
+            'place_id': place_id,
+            'identity': identity,
+            'match': match,
         }
 
     except Exception as e:
@@ -823,7 +1202,7 @@ def main():
     print("=" * 70)
 
     sql_select = f"""
-        SELECT id, name, address 
+        SELECT id, name, address, phone 
         FROM hospitals 
         WHERE (description IS NULL OR updated_at < datetime('now', '-30 days')) 
         ORDER BY updated_at ASC LIMIT {LIMIT}
@@ -858,18 +1237,26 @@ def main():
         for idx, h in enumerate(hospitals, 1):
             h_id = h["id"]
             h_name = h["name"]
-            h_addr = h.get("address", "")
+            h_addr = h.get("address") or ""
+            h_phone = h.get("phone") or ""
 
             print(f"\n[{idx:02d}/{len(hospitals):02d}] 🏥 병원: {h_name} | ID: {h_id[:10]}...")
-            print(f"    📍 등록 주소: {h_addr if h_addr else '주소 정보 없음'}")
+            print(f"    📍 등록 주소: {h_addr if h_addr else '주소 정보 없음'} (☎ {h_phone or '전화 정보 없음'})")
 
             query_list = build_search_queries(h_name, h_addr)
             crawl_res = None
+            blocked_ids = set()
+            blocked_reasons = []
 
             for step, query in enumerate(query_list, 1):
                 print(f"    🔍 [시도 {step}/{len(query_list)}] '{query}' 검색 중...")
-                crawl_res = crawl_naver_place(query, h_name, h_addr, page)
-                if crawl_res:
+                outcome = crawl_naver_place(query, h_name, h_addr, page, h_phone, blocked_ids)
+                if outcome and outcome.get("blocked"):
+                    blocked_reasons.append(outcome.get("reason") or "mismatch")
+                    if outcome.get("place_id"):
+                        blocked_ids.add(outcome["place_id"])
+                elif outcome:
+                    crawl_res = outcome
                     print(f"    🎯 매칭 완료 (URL: {crawl_res['map_url']})")
                     break
                 if step < len(query_list):
@@ -917,6 +1304,9 @@ def main():
                 params = build_update_params(flags, crawl_res['map_url'], h_id)
                 if execute_d1_write(sql, params):
                     print("    💾 [D1 저장 완료] 고밀도 병원 정보 갱신 성공")
+            elif blocked_reasons:
+                reason_summary = ", ".join(dict.fromkeys(blocked_reasons))
+                print(f"    🛡️ [오매칭 차단] 모든 후보가 신원 불일치로 제외되어 D1 행을 수정하지 않고 유지합니다. (사유: {reason_summary})")
             else:
                 fallback_type = "한방" if ("한의원" in h_name or "한방병원" in h_name) else "양방"
                 if execute_d1_write(
