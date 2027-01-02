@@ -181,6 +181,141 @@ def extract_apollo_objects(raw_html):
                 continue
     return {}
 
+# ---------------------------------------------------------------------------
+# 3-1. 리뷰 수 추출 (방문자 리뷰 / 블로그 리뷰) — 추가 요청 없이 이미 받은 HTML·텍스트에서만 파싱
+# ---------------------------------------------------------------------------
+REVIEW_TEXT_PATTERNS = {
+    'visitor_review_count': re.compile(r'방문자\s*리뷰\s*([\d,]+\+?)'),
+    'blog_review_count': re.compile(r'블로그\s*리뷰\s*([\d,]+\+?)'),
+}
+
+def parse_review_count(value):
+    """'1,234' / '999+' / '12건' / 1234 → int. 비어 있거나 해석 불가면 None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        return int(value) if value >= 0 else None
+    s = str(value).strip()
+    if s.startswith('-'):
+        return None
+    match = re.search(r'\d[\d,]*', s)
+    if not match:
+        return None
+    try:
+        count = int(match.group(0).replace(',', ''))
+    except ValueError:
+        return None
+    return count if count >= 0 else None
+
+def _pick_first_count(obj, fields):
+    if not isinstance(obj, dict):
+        return None
+    for field in fields:
+        if field in obj:
+            parsed = parse_review_count(obj.get(field))
+            if parsed is not None:
+                return parsed
+    return None
+
+def extract_review_counts_from_apollo(merged_data):
+    """Apollo 상태에서 메인 장소 객체의 리뷰 수만 추출 (DirectoriesItem 등 하위 목록 항목 제외)"""
+    if not merged_data:
+        return None, None
+
+    place_detail = None
+    for key, val in merged_data.items():
+        if not isinstance(val, dict):
+            continue
+        if key.startswith('placeDetail('):
+            place_detail = val
+            break
+        for sub_key, sub_val in val.items():
+            if isinstance(sub_val, dict) and sub_key.startswith('placeDetail('):
+                place_detail = sub_val
+                break
+        if place_detail:
+            break
+
+    base_obj = None
+    blog = None
+    if place_detail:
+        base_ref = place_detail.get('base')
+        if isinstance(base_ref, dict) and base_ref.get('__ref'):
+            base_obj = merged_data.get(base_ref['__ref'])
+        # 화면·og:description에 노출되는 블로그 리뷰 수
+        fsas = place_detail.get('fsasReviews')
+        if isinstance(fsas, dict):
+            blog = parse_review_count(fsas.get('total'))
+
+    if base_obj is None:
+        for key, val in merged_data.items():
+            if not isinstance(val, dict):
+                continue
+            if re.match(r'^(?:PlaceDetailBase|HospitalBase|PlaceBase|Place):', key) and ('name' in val or 'id' in val):
+                base_obj = val
+                break
+
+    visitor = _pick_first_count(base_obj, ('visitorReviewsTotal', 'visitorReviewCount', 'visitorReviews'))
+    if blog is None:
+        blog = _pick_first_count(base_obj, ('cafeBlogReviewsTotal', 'blogCafeReviewCount', 'blogReviewCount'))
+
+    if visitor is None:
+        for key, val in merged_data.items():
+            if isinstance(val, dict) and ('VisitorReviewStatsResult' in key or val.get('__typename') == 'VisitorReviewStatsResult'):
+                review = val.get('review')
+                if isinstance(review, dict):
+                    visitor = parse_review_count(review.get('totalCount'))
+                    if visitor is not None:
+                        break
+
+    if visitor is None or blog is None:
+        for key, val in merged_data.items():
+            if not isinstance(val, dict):
+                continue
+            if key.startswith(('DirectoriesItem:', 'FsasReview:', 'PlaceDetailTopPhotoItem:')):
+                continue
+            if visitor is None:
+                visitor = _pick_first_count(val, ('visitorReviewsTotal', 'visitorReviewCount'))
+            if blog is None:
+                blog = _pick_first_count(val, ('cafeBlogReviewsTotal', 'blogReviewCount'))
+            if visitor is not None and blog is not None:
+                break
+
+    return visitor, blog
+
+def extract_review_counts_from_text(*raw_texts):
+    visitor = None
+    blog = None
+    for raw in raw_texts:
+        if not raw:
+            continue
+        if visitor is None:
+            match = REVIEW_TEXT_PATTERNS['visitor_review_count'].search(raw)
+            if match:
+                visitor = parse_review_count(match.group(1))
+        if blog is None:
+            match = REVIEW_TEXT_PATTERNS['blog_review_count'].search(raw)
+            if match:
+                blog = parse_review_count(match.group(1))
+        if visitor is not None and blog is not None:
+            break
+    return visitor, blog
+
+def extract_review_counts(home_text, info_text, home_html, info_html):
+    merged = {}
+    merged.update(extract_apollo_objects(home_html))
+    merged.update(extract_apollo_objects(info_html))
+    visitor, blog = extract_review_counts_from_apollo(merged)
+    if visitor is None or blog is None:
+        text_visitor, text_blog = extract_review_counts_from_text(home_html, info_html, home_text, info_text)
+        if visitor is None:
+            visitor = text_visitor
+        if blog is None:
+            blog = text_blog
+    return visitor, blog
+
 def parse_merged_apollo_state(home_html, info_html):
     """홈과 정보탭의 Apollo JSON을 병합해 고밀도 의료기관 데이터 추출"""
     merged_data = {}
@@ -364,6 +499,7 @@ def analyze_hospital_data(home_text, info_text, home_html, info_html, name=""):
         'has_yakchim': 0, 'is_cheopyak': 0, 'has_parking': 0,
         'has_ward': 0, 'is_traffic_acc': 0, 'business_hours': None, 'lunch_time': None,
         'description': None, 'is_hanbang': '양방',
+        'visitor_review_count': None, 'blog_review_count': None,
         '_parser_source': 'DOM Fallback'
     }
 
@@ -374,6 +510,10 @@ def analyze_hospital_data(home_text, info_text, home_html, info_html, name=""):
 
     apollo_res = parse_merged_apollo_state(home_html, info_html)
     fallback_res = parse_from_text_fallback(combined_text)
+
+    visitor_review_count, blog_review_count = extract_review_counts(home_text, info_text, home_html, info_html)
+    flags['visitor_review_count'] = visitor_review_count
+    flags['blog_review_count'] = blog_review_count
 
     if apollo_res:
         flags['_parser_source'] = 'Apollo JSON (Home+Info)'
@@ -627,6 +767,55 @@ def crawl_naver_place(query, target_name, target_address, page):
 # ---------------------------------------------------------------------------
 # 6. 메인 실행 루프
 # ---------------------------------------------------------------------------
+UPDATE_HOSPITAL_SQL = """
+    UPDATE hospitals SET
+        description = COALESCE(?, description),
+        navermap_url = ?,
+        is_silbi = ?,
+        has_chuna = ?,
+        has_night = ?,
+        has_365 = ?,
+        has_yakchim = ?,
+        is_cheopyak = ?,
+        has_parking = ?,
+        has_ward = ?,
+        is_traffic_acc = ?,
+        business_hours = COALESCE(?, business_hours),
+        lunch_time = COALESCE(?, lunch_time),
+        is_hanbang = ?,
+        visitor_review_count = COALESCE(?, visitor_review_count),
+        blog_review_count = COALESCE(?, blog_review_count),
+        review_updated_at = CASE
+            WHEN ? IS NOT NULL OR ? IS NOT NULL THEN CURRENT_TIMESTAMP
+            ELSE review_updated_at
+        END,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+"""
+
+def build_update_params(flags, map_url, hospital_id):
+    return [
+        flags['description'],
+        map_url,
+        flags['is_silbi'],
+        flags['has_chuna'],
+        flags['has_night'],
+        flags['has_365'],
+        flags['has_yakchim'],
+        flags['is_cheopyak'],
+        flags['has_parking'],
+        flags['has_ward'],
+        flags['is_traffic_acc'],
+        flags['business_hours'],
+        flags['lunch_time'],
+        flags['is_hanbang'],
+        flags['visitor_review_count'],
+        flags['blog_review_count'],
+        flags['visitor_review_count'],
+        flags['blog_review_count'],
+        hospital_id
+    ]
+
 def main():
     LIMIT = 50
     print("\n" + "=" * 70)
@@ -721,44 +910,11 @@ def main():
                         print(f"      │   {line}")
                 else:
                     print("      ├─ 상세소개   : 미등록 (0자)")
+                print(f"      ├─ 리뷰 수    : 방문자 {flags['visitor_review_count'] if flags['visitor_review_count'] is not None else '미탐지'} / 블로그 {flags['blog_review_count'] if flags['blog_review_count'] is not None else '미탐지'}")
                 print(f"      └─ 활성 태그  : {', '.join(active_badges) if active_badges else '없음'}")
 
-                sql = """
-                    UPDATE hospitals SET
-                        description = COALESCE(?, description),
-                        navermap_url = ?,
-                        is_silbi = ?,
-                        has_chuna = ?,
-                        has_night = ?,
-                        has_365 = ?,
-                        has_yakchim = ?,
-                        is_cheopyak = ?,
-                        has_parking = ?,
-                        has_ward = ?,
-                        is_traffic_acc = ?,
-                        business_hours = COALESCE(?, business_hours),
-                        lunch_time = COALESCE(?, lunch_time),
-                        is_hanbang = ?,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
-                """
-                params = [
-                    flags['description'],
-                    crawl_res['map_url'],
-                    flags['is_silbi'],
-                    flags['has_chuna'],
-                    flags['has_night'],
-                    flags['has_365'],
-                    flags['has_yakchim'],
-                    flags['is_cheopyak'],
-                    flags['has_parking'],
-                    flags['has_ward'],
-                    flags['is_traffic_acc'],
-                    flags['business_hours'],
-                    flags['lunch_time'],
-                    flags['is_hanbang'],
-                    h_id
-                ]
+                sql = UPDATE_HOSPITAL_SQL
+                params = build_update_params(flags, crawl_res['map_url'], h_id)
                 if execute_d1_write(sql, params):
                     print("    💾 [D1 저장 완료] 고밀도 병원 정보 갱신 성공")
             else:
